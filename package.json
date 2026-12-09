@@ -6,7 +6,9 @@
   "author": "Stanley Projects",
   "scripts": {
     "start": "unset ELECTRON_RUN_AS_NODE && electron .",
-    "build": "electron-builder --win"
+    "build": "electron-builder --win",
+    "build:linux": "electron-builder --linux dir",
+    "test": "node --test"
   },
   "dependencies": {},
   "devDependencies": {
@@ -26,14 +28,15 @@
       "index.html",
       "styles.css",
       "agent-hook.js",
+      "linux.js",
       "assets/tray-active.png",
       "assets/tray-inactive.png",
       "assets/icon.png",
       "assets/icon.ico"
     ],
-
     "asarUnpack": [
-      "agent-hook.js"
+      "agent-hook.js",
+      "assets/icon.png"
     ],
     "win": {
       "target": "nsis",
@@ -47,6 +50,12 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Insomnia",
       "include": "build/installer.nsh"
+    },
+    "linux": {
+      "target": "dir",
+      "icon": "assets/icon.png",
+      "category": "Utility",
+      "executableName": "insomnia-awake"
     }
   }
 }

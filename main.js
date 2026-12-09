@@ -3,6 +3,10 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile, spawn } = require('child_process');
+const linux = require('./linux');
+
+const IS_WINDOWS = process.platform === 'win32';
+const IS_LINUX = process.platform === 'linux';
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let mainWindow = null;
@@ -20,15 +24,14 @@ let appLastSeen = {};     // exe.toLowerCase() → timestamp, for watched apps g
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
 const ASSETS = path.join(__dirname, 'assets');
 // In production (asar), agent-hook.js is unpacked to app.asar.unpacked/
-const HOOK_SCRIPT = app.isPackaged
-  ? path.join(__dirname.replace('app.asar', 'app.asar.unpacked'), 'agent-hook.js')
-  : path.join(__dirname, 'agent-hook.js');
+const UNPACKED = app.isPackaged ? __dirname.replace('app.asar', 'app.asar.unpacked') : __dirname;
+const HOOK_SCRIPT = path.join(UNPACKED, 'agent-hook.js');
 const SESSIONS_DIR = path.join(os.homedir(), '.insomnia');
 const SESSIONS_FILE = path.join(SESSIONS_DIR, 'agent-sessions.json');
-// Hook launcher: a tiny .cmd shim so hooks never depend on the user having Node
-// installed. It runs the app's own bundled Electron binary in Node mode, so a
-// fresh install works on a machine with no Node runtime at all.
-const HOOK_LAUNCHER = path.join(SESSIONS_DIR, 'insomnia-hook.cmd');
+// Hook launcher: a tiny .cmd shim (a shell script on Linux) so hooks never depend
+// on the user having Node installed. It runs the app's own bundled Electron binary
+// in Node mode, so a fresh install works on a machine with no Node runtime at all.
+const HOOK_LAUNCHER = path.join(SESSIONS_DIR, IS_WINDOWS ? 'insomnia-hook.cmd' : 'insomnia-hook.sh');
 const SESSION_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes — timeout between hook events
 const SESSION_PROCESS_GRACE_MS = 5 * 60 * 1000; // 5 minutes — covers long AI responses with no tool calls
 // Integrations that tell us explicitly when a turn ends (Claude Code's Stop hook)
@@ -155,6 +158,16 @@ function loadConfig() {
 
 function applyStartupSetting() {
   if (!app.isPackaged) return;
+  if (IS_LINUX) {
+    // Electron's login items don't exist on Linux: write (or remove) an autostart entry.
+    try {
+      const file = linux.autostartFile();
+      if (!config.launchOnStartup) { fs.rmSync(file, { force: true }); return; }
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, linux.autostartEntry(process.execPath, path.join(UNPACKED, 'assets', 'icon.png')));
+    } catch {}
+    return;
+  }
   app.setLoginItemSettings({ openAtLogin: config.launchOnStartup });
 }
 
@@ -174,7 +187,33 @@ function saveConfig() {
 // the power button, or a critical battery action.
 const POWER_BLOCKER_TYPE = 'prevent-display-sleep';
 
+// Linux: Electron's request goes over D-Bus to the desktop's session or screensaver
+// service, which not every desktop has. A logind "sleep:idle" inhibitor (systemd-inhibit,
+// the same lock `systemd-inhibit --list` shows) also stops idle and manual suspend on any
+// systemd desktop. It holds the lock while its child (cat) waits on our pipe, so if
+// Insomnia exits or crashes the pipe closes and the lock is released with it.
+let inhibitor = null;
+let inhibitorUnavailable = false;
+
+function ensureLogindInhibitor() {
+  if (!IS_LINUX || inhibitorUnavailable) return;
+  if (inhibitor && inhibitor.exitCode === null && inhibitor.signalCode === null) return;
+  const child = spawn('systemd-inhibit',
+    ['--what=sleep:idle', '--who=Insomnia', '--why=A coding agent is working', '--mode=block', 'cat'],
+    { stdio: ['pipe', 'ignore', 'ignore'] });
+  child.on('error', () => { inhibitorUnavailable = true; if (inhibitor === child) inhibitor = null; }); // no systemd
+  child.stdin.on('error', () => {});
+  inhibitor = child;
+}
+
+function releaseLogindInhibitor() {
+  if (!inhibitor) return;
+  try { inhibitor.stdin.end(); inhibitor.kill(); } catch {}
+  inhibitor = null;
+}
+
 function ensurePowerBlockers() {
+  ensureLogindInhibitor();
   // Re-asserted on every poll, not only on transition: a request that Windows or
   // Electron drops would otherwise leave the tray reporting "staying awake" while
   // nothing actually holds the machine up.
@@ -183,6 +222,7 @@ function ensurePowerBlockers() {
 }
 
 function releasePowerBlockers() {
+  releaseLogindInhibitor();
   for (const id of powerSaveIds) {
     if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id);
   }
@@ -241,29 +281,25 @@ function checkRunningProcesses() {
     return;
   }
 
-  const proc = spawn('tasklist', { stdio: 'pipe', shell: true, windowsHide: true });
-  let output = '';
-  proc.stdout.on('data', d => { output += d.toString(); });
-  proc.on('close', () => {
-    const lower = output.toLowerCase();
+  listProcesses().then(lower => {
 
     // Check apps — with 30s grace period so a brief disappearance doesn't instantly deactivate
     const now = Date.now();
     for (const a of enabledApps) {
-      if (lower.includes(a.exe.toLowerCase())) {
+      if (isRunning(lower, a.exe)) {
         appLastSeen[a.exe.toLowerCase()] = now;
       }
     }
     runningWatchedApps = enabledApps.filter(a => {
       const key = a.exe.toLowerCase();
-      if (lower.includes(key)) return true;
+      if (isRunning(lower, a.exe)) return true;
       return (now - (appLastSeen[key] || 0)) < PROCESS_GRACE_MS;
     });
 
     // Check process-based integrations — with 30s grace period
     for (const def of processIntegrations) {
-      const isRunning = def.processNames.some(p => lower.includes(p.toLowerCase()));
-      if (isRunning) {
+      const running = def.processNames.some(p => isRunning(lower, p));
+      if (running) {
         processLastSeen[def.id] = now;
         if (!activeIntegrations.find(a => a.id === def.id)) {
           activeIntegrations.push({ id: def.id, name: def.name, reason: 'process' });
@@ -278,10 +314,23 @@ function checkRunningProcesses() {
 
     checkAgentSessions(lower);
   });
-  proc.on('error', () => {
-    runningWatchedApps = [];
-    checkAgentSessions('');
+}
+
+// Running processes, lower-case: tasklist's output on Windows, process names on Linux.
+function listProcesses() {
+  if (!IS_WINDOWS) return Promise.resolve(linux.listProcessNames());
+  return new Promise(resolve => {
+    const proc = spawn('tasklist', { stdio: 'pipe', shell: true, windowsHide: true });
+    let output = '';
+    proc.stdout.on('data', d => { output += d.toString(); });
+    proc.on('close', () => resolve(output.toLowerCase()));
+    proc.on('error', () => resolve(''));
   });
+}
+
+// Whether a process name ("claude.exe", an app's exe) appears in listProcesses()'s result.
+function isRunning(processes, name) {
+  return IS_WINDOWS ? processes.includes(name.toLowerCase()) : linux.isProcessRunning(processes, name);
 }
 
 // ── Agent Session Monitoring (Hook-based integrations) ─────────────────────────
@@ -318,7 +367,7 @@ function checkAgentSessions(tasklistLower) {
 
       // Check if the process is still running (covers background tasks / idle gaps)
       const processAlive = def.processNames && tasklistLower
-        ? def.processNames.some(p => tasklistLower.includes(p.toLowerCase()))
+        ? def.processNames.some(p => isRunning(tasklistLower, p))
         : false;
 
       // If the process is alive, allow a longer grace period (long tool calls,
@@ -592,6 +641,12 @@ function ensureHookLauncher() {
   try {
     if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
+    if (!IS_WINDOWS) {
+      fs.writeFileSync(HOOK_LAUNCHER, linux.hookLauncherScript(process.execPath, HOOK_SCRIPT), { mode: 0o755 });
+      fs.chmodSync(HOOK_LAUNCHER, 0o755); // mode only applies when the file is created
+      return true;
+    }
+
     const exeWin = process.execPath;
     const hookWin = HOOK_SCRIPT;
     const exePosix = exeWin.split('\\').join('/');
@@ -621,6 +676,7 @@ function ensureHookLauncher() {
 function isInsomniaHookCommand(command) {
   if (!command) return false;
   return command.includes('insomnia-hook.cmd')
+    || command.includes('insomnia-hook.sh')
     || command.includes('agent-hook.js')
     || command.includes('cc-caffeine');
 }
@@ -717,13 +773,14 @@ const INSOMNIA_NOTIFY_MARKER = '# Insomnia notify hook (auto-managed)';
 function buildCodexNotifyLine() {
   // TOML literal strings (single quotes) keep Windows backslashes intact, and
   // Codex spawns notify through CreateProcess, which cannot launch a .cmd
-  // directly — hence the cmd /c wrapper.
+  // directly — hence the cmd /c wrapper. On Linux the shell script runs as is.
+  if (!IS_WINDOWS) return `notify = ['${HOOK_LAUNCHER}', 'stay-awake', 'codex-cli']`;
   return `notify = ['cmd', '/c', '${HOOK_LAUNCHER}', 'stay-awake', 'codex-cli']`;
 }
 
 // Recognise Insomnia's own notify line in any form we have ever written.
 function isInsomniaNotifyLine(line) {
-  return line.includes('insomnia-hook.cmd') || line.includes('agent-hook.js');
+  return line.includes('insomnia-hook.cmd') || line.includes('insomnia-hook.sh') || line.includes('agent-hook.js');
 }
 
 function hasExternalCodexNotify(lines) {
@@ -868,9 +925,10 @@ function createTray() {
   ]);
   tray.setContextMenu(contextMenu);
   tray.on('double-click', () => { mainWindow.show(); });
+  if (IS_LINUX) tray.on('click', () => { mainWindow.show(); }); // Linux trays report single clicks only
 
   // Try to promote tray icon to always-visible on Windows
-  promoteTrayIcon();
+  if (IS_WINDOWS) promoteTrayIcon();
 }
 
 function promoteTrayIcon() {
@@ -893,6 +951,7 @@ function promoteTrayIcon() {
 
 // ── App Discovery ──────────────────────────────────────────────────────────────
 function discoverInstalledApps() {
+  if (!IS_WINDOWS) return Promise.resolve(linux.discoverInstalledApps());
   return new Promise((resolve) => {
     const tmpFile = require('path').join(require('os').tmpdir(), 'insomnia-apps.json');
     const psScript = `
@@ -1270,7 +1329,7 @@ function setupIPC() {
   ipcMain.handle('browse-exe', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Select Application',
-      filters: [{ name: 'Executables', extensions: ['exe'] }],
+      filters: IS_WINDOWS ? [{ name: 'Executables', extensions: ['exe'] }] : [],
       properties: ['openFile']
     });
     if (result.canceled || result.filePaths.length === 0) return null;

@@ -96,6 +96,25 @@ npm install
 npm start
 ```
 
+### Linux
+
+Runs on Linux too (tested on Ubuntu x64; also builds for ARM64, e.g. Raspberry Pi OS). Needs Node.js 18+ to build:
+
+```bash
+bash build/install-linux.sh
+```
+
+It builds Insomnia, installs it in `~/.local/lib/insomnia` (the program is `insomnia-awake`, so it doesn't clash with Kong's Insomnia API client), adds it to the app menu and starts it. sudo asks for your password once so Electron's sandbox helper can work. Insomnia then sets up the hooks and start-at-sign-in itself, as on Windows.
+
+What differs on Linux:
+
+- **Staying awake**: Electron's request to the desktop (D-Bus), plus a logind `sleep:idle` inhibitor (`systemd-inhibit --list` shows it while Insomnia keeps the machine awake). The inhibitor ends with Insomnia, even if it crashes.
+- **Hooks**: `~/.insomnia/insomnia-hook.sh` instead of the `.cmd` launcher; Codex's `notify` runs it directly.
+- **Processes**: read from `/proc` instead of `tasklist`, matched by process name (`claude`, `ollama`…).
+- **Add an app**: lists the apps in your app menu (their `.desktop` files). Apps started through Flatpak or Snap can't be matched to a process, so they aren't listed.
+- **Start at sign-in**: an entry in `~/.config/autostart`.
+- `npm test` runs the Linux helpers' tests (`linux.test.js`, Node's built-in test runner).
+
 ## How It Works
 
 Insomnia uses Electron's `powerSaveBlocker` API to prevent Windows from entering sleep mode. It evaluates whether to stay awake based on three signals:
